@@ -1,0 +1,199 @@
+# toolpath.nvim
+
+Neovim plugin for [Toolpath](https://github.com/empathic-ai/toolpath) — records
+your editing history as structured provenance documents.
+
+Every edit you make, every undo branch you abandon, captured as a DAG of steps
+with diffs, actors, and timestamps. When you close the buffer, the session
+exports a Toolpath
+[Path](https://github.com/empathic-ai/toolpath/blob/main/RFC.md) document.
+
+## How it works
+
+Neovim's undo tree is already a DAG. When you undo and make a different edit, it
+creates a branch — the old branch becomes a dead end. toolpath.nvim maps this
+directly to Toolpath's step DAG:
+
+```
+              +-- step-3a -- step-4a     (dead end: you undid this)
+step-1 -- step-2 --+
+              +-- step-3b -- step-4b     (head: where you ended up)
+```
+
+The plugin hooks `TextChanged` events, tracks undo sequence numbers, and shells
+out to the `path track` CLI to compute diffs and build the document
+incrementally. The plugin is thin (~250 lines of Lua) — all the heavy lifting
+happens in the CLI.
+
+## Requirements
+
+- Neovim >= 0.10 (for `vim.system`)
+- The [`path`](https://github.com/empathic-ai/toolpath) CLI binary on `$PATH` (or configured via `bin`)
+
+## Installation
+
+### lazy.nvim
+
+```lua
+{
+  "empathic-ai/toolpath-nvim",
+  config = function()
+    require("toolpath").setup({
+      actor = "human:alex",
+      source = "neovim",
+      record = {
+        dir = "~/.local/share/toolpath",
+      },
+    })
+  end,
+}
+```
+
+### Manual
+
+Clone into your Neovim runtime path:
+
+```bash
+git clone https://github.com/empathic-ai/toolpath-nvim \
+  ~/.local/share/nvim/site/pack/toolpath/start/toolpath-nvim
+```
+
+Then add `require("toolpath").setup({...})` to your `init.lua`.
+
+## Configuration
+
+```lua
+require("toolpath").setup({
+  -- Path to the `path` binary (default: "path", found on $PATH)
+  bin = "/usr/local/bin/path",
+
+  -- Default actor for all sessions (default: "human:$USER")
+  actor = "human:alex",
+
+  -- Actor definitions — included in the Path document's meta.actors block
+  actors = {
+    ["human:alex"] = {
+      name = "Alex",
+      identities = {
+        { system = "github", id = "akesling" },
+        { system = "email", id = "alex@example.com" },
+      },
+    },
+  },
+
+  -- Path-level metadata
+  title = "Editing session",   -- optional, omitted if nil
+  source = "neovim",           -- optional, omitted if nil
+
+  -- Session recording
+  record = {
+    dir = "~/.local/share/toolpath",  -- required: where session files go
+    auto = true,                       -- default true; false = manual :ToolpathStart only
+    pattern = "*",                     -- default "*"; glob to filter files
+  },
+})
+```
+
+### `record` options
+
+| Key | Default | Description |
+|---|---|---|
+| `dir` | *(required)* | Directory for session state files. Created automatically. Supports `~`. |
+| `auto` | `true` | Auto-start recording when a file is opened. Set `false` for manual control. |
+| `pattern` | `"*"` | Glob pattern to filter which files are auto-tracked. |
+
+Examples:
+
+```lua
+-- Record everything
+record = { dir = "~/.local/share/toolpath" }
+
+-- Only record Rust files
+record = { dir = "~/.local/share/toolpath", pattern = "*.rs" }
+
+-- Configure the output directory but start sessions manually
+record = { dir = "~/.local/share/toolpath", auto = false }
+```
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `:ToolpathStart [actor]` | Start tracking the current buffer. Optional actor override. |
+| `:ToolpathStop` | Stop tracking and close the session. |
+| `:ToolpathNote <text>` | Annotate the current head step with intent. |
+| `:ToolpathExport [file]` | Export the Path document. Opens in a scratch buffer if no file given. |
+
+## Lua API
+
+All functions are available on the `require("toolpath")` module:
+
+```lua
+local toolpath = require("toolpath")
+
+toolpath.setup(opts)              -- configure the plugin
+toolpath.start(actor, quiet)      -- start tracking current buffer
+toolpath.stop(bufnr)              -- stop tracking (default: current buffer)
+toolpath.note(intent)             -- annotate the current head step
+toolpath.export(output_file)      -- export Path document
+```
+
+## Undo tree navigation
+
+The plugin correctly handles undo, redo, and undo tree browsers like
+[vim-mundo](https://github.com/simnalamburt/vim-mundo). The Toolpath DAG mirrors
+the Neovim undo tree — same nodes, same branches, same dead ends.
+
+It distinguishes new edits from navigation by checking whether
+`undotree().seq_last` increased:
+
+- **New edit** (`seq_last` increased): computes a diff and creates a Toolpath
+  step. If multiple undo entries were created between TextChanged firings (e.g.,
+  by a plugin or macro), intermediate states are replayed to capture each entry
+  individually.
+- **Navigation** (`seq_last` unchanged): caches the buffer content via `path
+  track visit` and inherits the step mapping from the nearest ancestor step (by
+  walking `undotree().entries`). This means branching from any point in the undo
+  tree — even intermediate states that weren't explicit TextChanged boundaries —
+  wires the parent correctly.
+
+You can freely jump around the undo tree with mundo, undo/redo, `g-`/`g+`, or
+`:earlier`/`:later`. Only genuinely new edits produce steps. Branches in the
+undo tree map to branches in the Toolpath DAG.
+
+## What gets recorded
+
+Each Toolpath step contains:
+
+- **A unified diff** of the change (computed by the `similar` crate)
+- **The actor** who made the change (e.g. `human:alex`)
+- **A timestamp** (ISO 8601)
+- **Parent references** wiring the step into the DAG
+
+The full Path document includes all steps — including dead ends from abandoned
+undo branches — plus optional metadata (title, source, actor definitions).
+
+## Architecture
+
+```
+ Neovim                          CLI
++------------------+     +-------------------+
+|  toolpath.nvim   |     |  path track init  |  -- creates session
+|                  | --> |  path track step  |  -- records each edit
+|  hooks:          |     |  path track visit |  -- caches undo/redo nav
+|   TextChanged    |     |  path track note  |  -- annotates intent
+|   BufUnload      |     |  path track close |  -- exports + cleans up
+|                  |     +-------------------+
++------------------+
+        |                         |
+        v                         v
+  undo tree seq            session state file
+  (parent tracking)        (steps, diffs, DAG)
+```
+
+The CLI is editor-agnostic. VS Code, Emacs, or any other editor can use the same
+`path track` subcommands.
+
+## License
+
+Apache-2.0

@@ -1,0 +1,167 @@
+*toolpath.txt*    Record Neovim editing history as Toolpath provenance documents
+
+Author:  Empathic
+License: Apache-2.0
+
+==============================================================================
+CONTENTS                                                   *toolpath-contents*
+
+    1. Introduction ............................ |toolpath-introduction|
+    2. Requirements ............................ |toolpath-requirements|
+    3. Setup ................................... |toolpath-setup|
+    4. Commands ................................ |toolpath-commands|
+    5. Lua API ................................. |toolpath-api|
+    6. How it works ............................ |toolpath-how-it-works|
+
+==============================================================================
+1. INTRODUCTION                                        *toolpath-introduction*
+
+toolpath.nvim records your editing history as Toolpath Path documents.
+Every edit, every undo branch — captured as a DAG of steps with diffs,
+actors, and timestamps.
+
+Neovim's undo tree is already a DAG. This plugin maps undo sequences to
+Toolpath steps and shells out to the `path track` CLI for diffing and
+document building.
+
+==============================================================================
+2. REQUIREMENTS                                        *toolpath-requirements*
+
+- Neovim >= 0.10 (for |vim.system()|)
+- The `path` CLI binary (from the Toolpath project)
+
+==============================================================================
+3. SETUP                                                    *toolpath-setup*
+
+Call |toolpath.setup()| from your init.lua:
+>lua
+    require("toolpath").setup({
+      actor = "human:alex",
+      source = "neovim",
+      record = {
+        dir = "~/.local/share/toolpath",
+      },
+    })
+<
+                                                      *toolpath-setup-options*
+
+bin ~
+    string (default: `"path"`)
+    Path to the `path` CLI binary.
+
+actor ~
+    string (default: `"human:" .. $USER`)
+    Default actor for all sessions.
+
+actors ~
+    table (default: nil)
+    Actor definitions included in the Path document. Keyed by actor string:
+>lua
+    actors = {
+      ["human:alex"] = {
+        name = "Alex",
+        identities = {
+          { system = "email", id = "alex@example.com" },
+        },
+      },
+    }
+<
+title ~
+    string (default: nil)
+    Path-level title. Omitted from output if nil.
+
+source ~
+    string (default: nil)
+    Path-level source tag. Omitted from output if nil.
+
+record ~
+    table (default: nil)
+    Session recording configuration. If set, `dir` is required.
+
+    record.dir ~
+        string (required)
+        Directory for session state files. Created automatically.
+        Supports `~` expansion.
+
+    record.auto ~
+        boolean (default: true)
+        Auto-start recording on |BufReadPost|.
+        Set to `false` for manual |:ToolpathStart| only.
+
+    record.pattern ~
+        string (default: `"*"`)
+        Glob pattern to filter which files are auto-tracked.
+
+==============================================================================
+4. COMMANDS                                              *toolpath-commands*
+
+                                                          *:ToolpathStart*
+:ToolpathStart [actor]
+    Start tracking the current buffer. Optionally override the actor.
+
+                                                          *:ToolpathStop*
+:ToolpathStop
+    Stop tracking the current buffer and close the session. The session
+    is exported as a Path document before cleanup.
+
+                                                          *:ToolpathNote*
+:ToolpathNote {text}
+    Set `meta.intent` on the current head step. Use this to annotate
+    what you just did or are about to do.
+
+                                                          *:ToolpathExport*
+:ToolpathExport [file]
+    Export the current session as a Toolpath Path document (JSON).
+    If {file} is given, writes to that path. Otherwise opens in a
+    new scratch buffer with filetype=json.
+
+==============================================================================
+5. LUA API                                                  *toolpath-api*
+
+All functions are on the `require("toolpath")` module.
+
+                                                        *toolpath.setup()*
+toolpath.setup({opts})
+    Configure the plugin. See |toolpath-setup-options|.
+
+                                                        *toolpath.start()*
+toolpath.start([actor], [quiet])
+    Start tracking the current buffer. {actor} overrides the default.
+    {quiet} suppresses notifications (used internally by auto mode).
+
+                                                        *toolpath.stop()*
+toolpath.stop([bufnr])
+    Stop tracking and close the session. Defaults to current buffer.
+
+                                                        *toolpath.note()*
+toolpath.note({intent})
+    Annotate the current head step with an intent string.
+
+                                                        *toolpath.export()*
+toolpath.export([output_file])
+    Export the Path document. Opens in scratch buffer if no file given.
+
+==============================================================================
+6. HOW IT WORKS                                      *toolpath-how-it-works*
+
+1. |:ToolpathStart| (or auto mode) calls `path track init`, piping the
+   buffer content as the initial state. The CLI returns a session file path.
+
+2. On each |TextChanged| / |TextChangedI|, the plugin checks
+   |undotree()|. If the undo sequence changed, it pipes the buffer
+   content to `path track step` with the current and parent sequence
+   numbers. The CLI diffs against the cached parent state and creates
+   a Step (or skips if the diff is empty).
+
+3. |:ToolpathNote| calls `path track note` to set `meta.intent` on
+   the current head step.
+
+4. |:ToolpathStop| (or |BufUnload| / |VimLeavePre|) calls
+   `path track close`, which exports the final Path document and
+   deletes the session file.
+
+The `path track` CLI is editor-agnostic — any editor can use the same
+subcommands to build Toolpath documents.
+
+==============================================================================
+ vim:tw=78:ts=8:ft=help:norl:
