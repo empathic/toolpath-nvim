@@ -5,7 +5,9 @@
 
 local M = {}
 
--- Per-buffer state: { session_path, last_seq }
+M.version = "0.1.0"
+
+-- Per-buffer state: { session_path, last_seq, async_queue, step_count, ... }
 local buf_state = {}
 
 -- Resolved path to the `path` binary (set via setup or found on $PATH)
@@ -24,6 +26,9 @@ local default_source = nil
 -- Session directory (required for auto mode, optional for manual)
 local default_session_dir = nil
 
+-- Whether setup() has been called
+M._setup_done = false
+
 -- ── Helpers ──────────────────────────────────────────────────────────────
 
 local function get_actor(override)
@@ -35,6 +40,7 @@ local function get_buffer_text(bufnr)
   return table.concat(lines, "\n") .. "\n"
 end
 
+--- Synchronous CLI call. Used for init, close, note, export, and gap replay.
 local function run_cmd(args, stdin_text)
   local cmd = { path_bin, "track", unpack(args) }
   local result = vim.system(cmd, {
@@ -50,6 +56,66 @@ local function run_cmd(args, stdin_text)
   end
 
   return vim.trim(result.stdout or "")
+end
+
+--- Asynchronous CLI call. Fires callback on_exit(stdout, ok) on the main loop.
+local function run_cmd_async(args, stdin_text, on_exit)
+  local cmd = { path_bin, "track", unpack(args) }
+  vim.system(cmd, {
+    stdin = stdin_text,
+    text = true,
+    timeout = 5000,
+  }, function(result)
+    vim.schedule(function()
+      if result.code ~= 0 then
+        local stderr = result.stderr or ""
+        vim.notify("[toolpath] command failed: " .. stderr, vim.log.levels.ERROR)
+        if on_exit then on_exit(nil, false) end
+      else
+        local stdout = vim.trim(result.stdout or "")
+        if on_exit then on_exit(stdout, true) end
+      end
+    end)
+  end)
+end
+
+--- Enqueue an async CLI call on the per-buffer serial queue.
+--- Items run one at a time; each waits for the previous to finish.
+local function enqueue(bufnr, args, stdin_text, on_done)
+  local state = buf_state[bufnr]
+  if not state then return end
+
+  table.insert(state.async_queue, { args = args, stdin = stdin_text, on_done = on_done })
+
+  if state.queue_running then return end
+  state.queue_running = true
+
+  local function flush()
+    local s = buf_state[bufnr]
+    if not s then return end
+    if #s.async_queue == 0 then
+      s.queue_running = false
+      return
+    end
+    local item = table.remove(s.async_queue, 1)
+    run_cmd_async(item.args, item.stdin, function(stdout, ok)
+      if item.on_done then item.on_done(stdout, ok) end
+      flush()
+    end)
+  end
+
+  flush()
+end
+
+--- Drain the async queue synchronously (used during stop).
+local function drain_queue(bufnr)
+  local state = buf_state[bufnr]
+  if not state then return end
+  for _, item in ipairs(state.async_queue) do
+    run_cmd(item.args, item.stdin)
+  end
+  state.async_queue = {}
+  state.queue_running = false
 end
 
 --- Build a map of seq → parent_seq from undotree().entries.
@@ -82,6 +148,22 @@ local function find_step_ancestor(parent_map, seq, step_seqs)
     cur = parent
   end
   return 0
+end
+
+-- ── Buffer variable helpers ──────────────────────────────────────────────
+
+local function set_buf_vars(bufnr, state)
+  vim.b[bufnr].toolpath_tracking = true
+  vim.b[bufnr].toolpath_session = state.session_path
+  vim.b[bufnr].toolpath_actor = state.actor
+  vim.b[bufnr].toolpath_steps = state.step_count
+end
+
+local function clear_buf_vars(bufnr)
+  vim.b[bufnr].toolpath_tracking = nil
+  vim.b[bufnr].toolpath_session = nil
+  vim.b[bufnr].toolpath_actor = nil
+  vim.b[bufnr].toolpath_steps = nil
 end
 
 -- ── Core operations ──────────────────────────────────────────────────────
@@ -119,38 +201,40 @@ local function on_text_changed(bufnr)
           "--parent-seq", tostring(parent_map[seq] or prev_seq),
         }, content)
         state.step_seqs[seq] = true
+        state.step_count = state.step_count + 1
       end
       -- Restore to current seq
       vim.cmd("silent! undo " .. cur_seq)
       state.replaying = false
     end
 
-    -- Record the current edit
+    -- Record the current edit (async)
     local content = get_buffer_text(bufnr)
-    local result = run_cmd({
+    enqueue(bufnr, {
       "step",
       "--session", state.session_path,
       "--seq", tostring(cur_seq),
       "--parent-seq", tostring(prev_seq),
-    }, content)
+    }, content, function(stdout, ok)
+      if not buf_state[bufnr] then return end
+      if ok and stdout and stdout ~= "skip" then
+        vim.notify("[toolpath] " .. stdout, vim.log.levels.DEBUG)
+      end
+    end)
     state.step_seqs[cur_seq] = true
-
-    if result and result ~= "skip" then
-      vim.notify("[toolpath] " .. result, vim.log.levels.DEBUG)
-    end
+    state.step_count = state.step_count + 1
+    vim.b[bufnr].toolpath_steps = state.step_count
   else
     -- Navigation (undo/redo/mundo): cache content and inherit step mapping
-    -- so branches from this point wire to the correct parent step.
     local parent_map = build_parent_map(tree.entries)
     local ancestor = find_step_ancestor(parent_map, cur_seq, state.step_seqs)
 
-    local visit_args = {
+    enqueue(bufnr, {
       "visit",
       "--session", state.session_path,
       "--seq", tostring(cur_seq),
       "--inherit-from", tostring(ancestor),
-    }
-    run_cmd(visit_args, get_buffer_text(bufnr))
+    }, get_buffer_text(bufnr))
   end
 end
 
@@ -199,11 +283,17 @@ function M.start(actor_override, quiet)
   local tree = vim.fn.undotree()
   buf_state[bufnr] = {
     session_path = session_path,
+    actor = actor,
     last_seq = tree.seq_cur or 0,
     last_seq_last = tree.seq_last or 0,
-    step_seqs = {},    -- seqs that have recorded steps (for ancestor lookup)
-    replaying = false, -- guard against re-entrancy during gap replay
+    step_seqs = {},     -- seqs that have recorded steps (for ancestor lookup)
+    step_count = 0,     -- total steps recorded in this session
+    replaying = false,  -- guard against re-entrancy during gap replay
+    async_queue = {},   -- serial queue for async CLI calls
+    queue_running = false,
   }
+
+  set_buf_vars(bufnr, buf_state[bufnr])
 
   -- Set up autocommands for this buffer
   local group = vim.api.nvim_create_augroup("ToolpathTrack_" .. bufnr, { clear = true })
@@ -231,10 +321,16 @@ function M.stop(bufnr)
   local state = buf_state[bufnr]
   if not state then return end
 
+  -- Delete augroup first to stop new events from firing
+  pcall(vim.api.nvim_del_augroup_by_name, "ToolpathTrack_" .. bufnr)
+
+  -- Drain any pending async work before closing
+  drain_queue(bufnr)
+
   run_cmd({ "close", "--session", state.session_path, "--pretty" })
 
   -- Clean up
-  pcall(vim.api.nvim_del_augroup_by_name, "ToolpathTrack_" .. bufnr)
+  clear_buf_vars(bufnr)
   buf_state[bufnr] = nil
   vim.notify("[toolpath] tracking stopped", vim.log.levels.INFO)
 end
@@ -283,22 +379,76 @@ function M.export(output_file)
   end
 end
 
+-- ── Public utilities ─────────────────────────────────────────────────────
+
+--- Return a short string for use in statusline components.
+--- Returns "" when not tracking, "[toolpath: N steps]" when active.
+function M.statusline()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local state = buf_state[bufnr]
+  if not state then return "" end
+  return "[toolpath: " .. state.step_count .. " steps]"
+end
+
+--- Print current session info via vim.notify.
+function M.status()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local state = buf_state[bufnr]
+  if not state then
+    vim.notify("[toolpath] not tracking this buffer", vim.log.levels.WARN)
+    return
+  end
+  local tree = vim.fn.undotree()
+  vim.notify(table.concat({
+    "[toolpath] status",
+    "  session:  " .. state.session_path,
+    "  actor:    " .. state.actor,
+    "  steps:    " .. state.step_count,
+    "  undo seq: " .. (tree.seq_cur or 0),
+    "  version:  " .. M.version,
+  }, "\n"), vim.log.levels.INFO)
+end
+
+--- Internal accessor: resolved binary path (used by health check).
+function M._get_bin()
+  return path_bin
+end
+
+--- Internal accessor: session directory (used by health check).
+function M._get_session_dir()
+  return default_session_dir
+end
+
 -- ── Setup ────────────────────────────────────────────────────────────────
 
 --- Configure the plugin.
 ---@param opts table
 ---   - bin: string — path to the `path` binary
 ---   - actor: string — default actor (e.g. "human:alex")
----   - actors: table — actor definitions, keyed by actor string, e.g.:
----       { ["human:alex"] = { name = "Alex", identities = {{ system = "email", id = "alex@example.com" }} } }
+---   - actors: table — actor definitions, keyed by actor string
 ---   - title: string — default Path title (e.g. "Editing session")
 ---   - source: string — default Path source (e.g. "neovim")
 ---   - record: table — where to write session files
----       { dir = "~/.local/share/toolpath" }                          — record all files
----       { dir = "~/.local/share/toolpath", pattern = "*.rs" }        — only matching files
----       { dir = "~/.local/share/toolpath", auto = false }            — manual :ToolpathStart only
+---       { dir = "~/.local/share/toolpath" }
+---       { dir = "~/.local/share/toolpath", pattern = "*.rs" }
+---       { dir = "~/.local/share/toolpath", auto = false }
 function M.setup(opts)
   opts = opts or {}
+
+  -- Neovim version gate
+  if vim.fn.has("nvim-0.10") ~= 1 then
+    vim.notify("[toolpath] requires Neovim >= 0.10", vim.log.levels.ERROR)
+    return
+  end
+
+  -- Validate config types (Neovim 0.10+ positional form)
+  vim.validate("opts.bin", opts.bin, "string", true)
+  vim.validate("opts.actor", opts.actor, "string", true)
+  vim.validate("opts.actors", opts.actors, "table", true)
+  vim.validate("opts.title", opts.title, "string", true)
+  vim.validate("opts.source", opts.source, "string", true)
+  vim.validate("opts.record", opts.record, "table", true)
+
   if opts.bin then path_bin = opts.bin end
   if opts.actor then default_actor = opts.actor end
   if opts.actors then
@@ -307,11 +457,24 @@ function M.setup(opts)
   if opts.title then default_title = opts.title end
   if opts.source then default_source = opts.source end
 
+  -- Check that the binary is actually available
+  if vim.fn.executable(path_bin) ~= 1 then
+    vim.notify(
+      "[toolpath] binary not found: " .. path_bin .. " — tracking will not work",
+      vim.log.levels.WARN
+    )
+  end
+
   if opts.record then
     if type(opts.record) ~= "table" or not opts.record.dir then
       vim.notify("[toolpath] record requires { dir = '...' }", vim.log.levels.ERROR)
       return
     end
+
+    vim.validate("opts.record.dir", opts.record.dir, "string")
+    vim.validate("opts.record.auto", opts.record.auto, "boolean", true)
+    vim.validate("opts.record.pattern", opts.record.pattern, "string", true)
+
     default_session_dir = vim.fn.expand(opts.record.dir)
     vim.fn.mkdir(default_session_dir, "p")
     if opts.record.auto ~= false then
@@ -323,6 +486,8 @@ function M.setup(opts)
       })
     end
   end
+
+  M._setup_done = true
 end
 
 return M

@@ -11,7 +11,10 @@ CONTENTS                                                   *toolpath-contents*
     3. Setup ................................... |toolpath-setup|
     4. Commands ................................ |toolpath-commands|
     5. Lua API ................................. |toolpath-api|
-    6. How it works ............................ |toolpath-how-it-works|
+    6. Statusline .............................. |toolpath-statusline|
+    7. Buffer variables ........................ |toolpath-variables|
+    8. Health check ............................ |toolpath-health|
+    9. How it works ............................ |toolpath-how-it-works|
 
 ==============================================================================
 1. INTRODUCTION                                        *toolpath-introduction*
@@ -115,6 +118,11 @@ record ~
     If {file} is given, writes to that path. Otherwise opens in a
     new scratch buffer with filetype=json.
 
+                                                         *:ToolpathStatus*
+:ToolpathStatus
+    Print current session status: session path, actor, step count,
+    undo sequence number, and plugin version.
+
 ==============================================================================
 5. LUA API                                                  *toolpath-api*
 
@@ -141,8 +149,77 @@ toolpath.note({intent})
 toolpath.export([output_file])
     Export the Path document. Opens in scratch buffer if no file given.
 
+                                                    *toolpath.statusline()*
+toolpath.statusline()
+    Returns a string for use in statusline components.
+    Returns `""` when not tracking, `"[toolpath: N steps]"` when active.
+
+                                                       *toolpath.status()*
+toolpath.status()
+    Print session info via |vim.notify|: session path, actor, step count,
+    undo sequence, and plugin version. Also available as |:ToolpathStatus|.
+
+                                                       *toolpath.version*
+toolpath.version
+    String. The plugin version (e.g. `"0.1.0"`).
+
 ==============================================================================
-6. HOW IT WORKS                                      *toolpath-how-it-works*
+6. STATUSLINE                                          *toolpath-statusline*
+
+toolpath.nvim provides a statusline function that shows tracking status.
+
+With lualine: ~
+>lua
+    require("lualine").setup({
+      sections = {
+        lualine_x = {
+          { require("toolpath").statusline },
+        },
+      },
+    })
+<
+
+Native statusline: ~
+>lua
+    vim.o.statusline = "%f %m%=%{v:lua.require('toolpath').statusline()} %l:%c"
+<
+
+The function returns `""` when the current buffer is not being tracked,
+so it naturally hides itself when inactive.
+
+==============================================================================
+7. BUFFER VARIABLES                                    *toolpath-variables*
+
+When tracking is active, the following buffer-local variables are set:
+
+`vim.b.toolpath_tracking` ~
+    boolean — `true` while the buffer is being tracked.
+
+`vim.b.toolpath_session` ~
+    string — path to the session state file.
+
+`vim.b.toolpath_actor` ~
+    string — the actor for this session (e.g. `"human:alex"`).
+
+`vim.b.toolpath_steps` ~
+    number — total steps recorded so far.
+
+All variables are cleared (set to `nil`) when tracking stops.
+
+==============================================================================
+8. HEALTH CHECK                                            *toolpath-health*
+
+Run `:checkhealth toolpath` to verify your setup. The health check verifies:
+
+- Neovim version >= 0.10
+- `path` binary is found and executable
+- `path haiku` runs successfully (confirms it's the Toolpath CLI)
+- Session directory exists and is writable (if configured)
+- `setup()` has been called
+- Reports plugin version
+
+==============================================================================
+9. HOW IT WORKS                                      *toolpath-how-it-works*
 
 1. |:ToolpathStart| (or auto mode) calls `path track init`, piping the
    buffer content as the initial state. The CLI returns a session file path.
@@ -153,12 +230,17 @@ toolpath.export([output_file])
    numbers. The CLI diffs against the cached parent state and creates
    a Step (or skips if the diff is empty).
 
-3. |:ToolpathNote| calls `path track note` to set `meta.intent` on
+3. Normal `step` and `visit` calls run asynchronously via |vim.system()|
+   callbacks, with a per-buffer serial queue to guarantee ordering.
+   Gap replay (intermediate undo entries) stays synchronous.
+
+4. |:ToolpathNote| calls `path track note` to set `meta.intent` on
    the current head step.
 
-4. |:ToolpathStop| (or |BufUnload| / |VimLeavePre|) calls
-   `path track close`, which exports the final Path document and
-   deletes the session file.
+5. |:ToolpathStop| (or |BufUnload| / |VimLeavePre|) deletes the
+   autocommand group first (stopping new events), drains the async
+   queue synchronously, then calls `path track close` which exports
+   the final Path document and deletes the session file.
 
 The `path track` CLI is editor-agnostic — any editor can use the same
 subcommands to build Toolpath documents.

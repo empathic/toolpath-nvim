@@ -1,12 +1,12 @@
 # toolpath.nvim
 
-Neovim plugin for [Toolpath](https://github.com/empathic-ai/toolpath) — records
+Neovim plugin for [Toolpath](https://github.com/empathic/toolpath) — records
 your editing history as structured provenance documents.
 
 Every edit you make, every undo branch you abandon, captured as a DAG of steps
 with diffs, actors, and timestamps. When you close the buffer, the session
 exports a Toolpath
-[Path](https://github.com/empathic-ai/toolpath/blob/main/RFC.md) document.
+[Path](https://github.com/empathic/toolpath/blob/main/RFC.md) document.
 
 ## How it works
 
@@ -22,21 +22,26 @@ step-1 -- step-2 --+
 
 The plugin hooks `TextChanged` events, tracks undo sequence numbers, and shells
 out to the `path track` CLI to compute diffs and build the document
-incrementally. The plugin is thin (~250 lines of Lua) — all the heavy lifting
+incrementally. Normal edits and undo/redo navigations run asynchronously so the
+UI never blocks. The plugin is thin (~350 lines of Lua) — all the heavy lifting
 happens in the CLI.
 
 ## Requirements
 
 - Neovim >= 0.10 (for `vim.system`)
-- The [`path`](https://github.com/empathic-ai/toolpath) CLI binary on `$PATH` (or configured via `bin`)
+- The [`path`](https://github.com/empathic/toolpath) CLI binary on `$PATH` (or configured via `bin`)
 
 ## Installation
 
-### lazy.nvim
+### lazy.nvim (recommended)
+
+Add a file like `lua/plugins/toolpath.lua`:
 
 ```lua
-{
-  "empathic-ai/toolpath-nvim",
+return {
+  "empathic/toolpath-nvim",
+  cmd = { "ToolpathStart", "ToolpathStatus", "ToolpathExport" },
+  event = "BufReadPost",
   config = function()
     require("toolpath").setup({
       actor = "human:alex",
@@ -49,16 +54,32 @@ happens in the CLI.
 }
 ```
 
-### Manual
+`event` loads the plugin when a file is opened; `cmd` allows lazy-loading
+via any `:Toolpath*` command before that.
+
+### Without a plugin manager
 
 Clone into your Neovim runtime path:
 
 ```bash
-git clone https://github.com/empathic-ai/toolpath-nvim \
+git clone https://github.com/empathic/toolpath-nvim \
   ~/.local/share/nvim/site/pack/toolpath/start/toolpath-nvim
 ```
 
-Then add `require("toolpath").setup({...})` to your `init.lua`.
+Then call `setup()` in your `init.lua`:
+
+```lua
+require("toolpath").setup({
+  actor = "human:alex",
+  source = "neovim",
+  record = {
+    dir = "~/.local/share/toolpath",
+  },
+})
+```
+
+The `plugin/toolpath.lua` file registers all `:Toolpath*` commands
+automatically when Neovim loads the plugin from the runtime path.
 
 ## Configuration
 
@@ -123,6 +144,52 @@ record = { dir = "~/.local/share/toolpath", auto = false }
 | `:ToolpathStop` | Stop tracking and close the session. |
 | `:ToolpathNote <text>` | Annotate the current head step with intent. |
 | `:ToolpathExport [file]` | Export the Path document. Opens in a scratch buffer if no file given. |
+| `:ToolpathStatus` | Print session status: path, actor, step count, undo seq, version. |
+
+## Statusline
+
+`require("toolpath").statusline()` returns `"[toolpath: N steps]"` when
+tracking is active, and `""` otherwise.
+
+### lualine
+
+```lua
+require("lualine").setup({
+  sections = {
+    lualine_x = {
+      { require("toolpath").statusline },
+    },
+  },
+})
+```
+
+### Native statusline
+
+```lua
+vim.o.statusline = "%f %m%=%{v:lua.require('toolpath').statusline()} %l:%c"
+```
+
+## Buffer variables
+
+When tracking is active, the following buffer-local variables are set:
+
+| Variable | Type | Description |
+|---|---|---|
+| `vim.b.toolpath_tracking` | boolean | `true` while tracking |
+| `vim.b.toolpath_session` | string | Session state file path |
+| `vim.b.toolpath_actor` | string | Actor for this session |
+| `vim.b.toolpath_steps` | number | Total steps recorded |
+
+All variables are cleared when tracking stops.
+
+## Health check
+
+Run `:checkhealth toolpath` to verify your setup. It checks:
+
+- Neovim version
+- `path` binary is found and is the Toolpath CLI
+- Session directory is writable
+- `setup()` has been called
 
 ## Lua API
 
@@ -136,6 +203,9 @@ toolpath.start(actor, quiet)      -- start tracking current buffer
 toolpath.stop(bufnr)              -- stop tracking (default: current buffer)
 toolpath.note(intent)             -- annotate the current head step
 toolpath.export(output_file)      -- export Path document
+toolpath.statusline()             -- "[toolpath: N steps]" or ""
+toolpath.status()                 -- print session info via vim.notify
+toolpath.version                  -- "0.1.0"
 ```
 
 ## Undo tree navigation
@@ -179,8 +249,8 @@ undo branches — plus optional metadata (title, source, actor definitions).
  Neovim                          CLI
 +------------------+     +-------------------+
 |  toolpath.nvim   |     |  path track init  |  -- creates session
-|                  | --> |  path track step  |  -- records each edit
-|  hooks:          |     |  path track visit |  -- caches undo/redo nav
+|                  | --> |  path track step  |  -- records each edit (async)
+|  hooks:          |     |  path track visit |  -- caches undo/redo nav (async)
 |   TextChanged    |     |  path track note  |  -- annotates intent
 |   BufUnload      |     |  path track close |  -- exports + cleans up
 |                  |     +-------------------+
