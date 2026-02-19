@@ -48,26 +48,30 @@ function M.check()
     })
   end
 
-  -- Session directory
+  -- Session directories
   local session_dir = tp._get_session_dir()
   if session_dir then
-    local stat = vim.uv.fs_stat(session_dir)
-    if stat and stat.type == "directory" then
-      -- Check writable by attempting to create and remove a temp file
-      local test_path = session_dir .. "/.toolpath_health_check"
-      local f = io.open(test_path, "w")
-      if f then
-        f:close()
-        os.remove(test_path)
-        health.ok("session directory exists and is writable: " .. session_dir)
+    local function check_dir(label, dir)
+      local stat = vim.uv.fs_stat(dir)
+      if stat and stat.type == "directory" then
+        local test_path = dir .. "/.toolpath_health_check"
+        local f = io.open(test_path, "w")
+        if f then
+          f:close()
+          os.remove(test_path)
+          health.ok(label .. " exists and is writable: " .. dir)
+        else
+          health.error(label .. " is not writable: " .. dir)
+        end
       else
-        health.error("session directory is not writable: " .. session_dir)
+        health.warn(label .. " does not exist: " .. dir, {
+          "It will be created automatically on first use",
+        })
       end
-    else
-      health.warn("session directory does not exist: " .. session_dir, {
-        "It will be created automatically on first use",
-      })
     end
+
+    check_dir("live directory", tp._get_live_dir() or (session_dir .. "/live"))
+    check_dir("archive directory", tp._get_archive_dir() or (session_dir .. "/archive"))
   else
     health.info("no session directory configured (record.dir not set)")
   end

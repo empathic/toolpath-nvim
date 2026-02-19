@@ -83,8 +83,11 @@ record ~
 
     record.dir ~
         string (required)
-        Directory for session state files. Created automatically.
-        Supports `~` expansion.
+        Base directory for session data. Created automatically.
+        Supports `~` expansion. Two subdirectories are created:
+        `live/` for active session state files and `archive/` for
+        exported Path documents. A `README.md` is also written to
+        the base directory on first use.
 
     record.auto ~
         boolean (default: true)
@@ -239,8 +242,10 @@ Run `:checkhealth toolpath` to verify your setup. The health check verifies:
 
 5. |:ToolpathStop| (or |BufUnload| / |VimLeavePre|) deletes the
    autocommand group first (stopping new events), drains the async
-   queue synchronously, then calls `path track close` which exports
-   the final Path document and deletes the session file.
+   queue synchronously, then calls `path track close`. The exported
+   Path document is written to `archive/` as
+   `<filename>.<timestamp>.path.json` and the session state file in
+   `live/` is removed by the CLI.
 
 The `path track` CLI is editor-agnostic — any editor can use the same
 subcommands to build Toolpath documents.

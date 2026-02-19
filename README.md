@@ -119,7 +119,7 @@ require("toolpath").setup({
 
 | Key | Default | Description |
 |---|---|---|
-| `dir` | *(required)* | Directory for session state files. Created automatically. Supports `~`. |
+| `dir` | *(required)* | Base directory for session data. `live/` and `archive/` subdirs are created automatically. Supports `~`. |
 | `auto` | `true` | Auto-start recording when a file is opened. Set `false` for manual control. |
 | `pattern` | `"*"` | Glob pattern to filter which files are auto-tracked. |
 
@@ -135,6 +135,20 @@ record = { dir = "~/.local/share/toolpath", pattern = "*.rs" }
 -- Configure the output directory but start sessions manually
 record = { dir = "~/.local/share/toolpath", auto = false }
 ```
+
+The directory layout created by the plugin:
+
+```
+~/.local/share/toolpath/
+├── README.md         ← explains what's here
+├── live/             ← active session state files (temporary)
+└── archive/          ← exported Path documents (persistent)
+    ├── init.lua.20260217T143022.path.json
+    └── main.rs.20260217T150108.path.json
+```
+
+When a buffer is closed, the session is exported to `archive/` as
+`<filename>.<timestamp>.path.json` and the `live/` state file is cleaned up.
 
 ## Commands
 

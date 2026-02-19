@@ -23,8 +23,10 @@ local actor_def_json = nil
 local default_title = nil
 local default_source = nil
 
--- Session directory (required for auto mode, optional for manual)
-local default_session_dir = nil
+-- Session base directory and subdirectories
+local default_session_dir = nil  -- base dir (e.g. ~/.local/share/toolpath)
+local live_dir = nil             -- base/live — active session state files
+local archive_dir = nil          -- base/archive — exported Path documents
 
 -- Whether setup() has been called
 M._setup_done = false
@@ -272,9 +274,9 @@ function M.start(actor_override, quiet)
     table.insert(init_args, "--source")
     table.insert(init_args, default_source)
   end
-  if default_session_dir then
+  if live_dir then
     table.insert(init_args, "--session-dir")
-    table.insert(init_args, default_session_dir)
+    table.insert(init_args, live_dir)
   end
 
   local session_path = run_cmd(init_args, content)
@@ -327,7 +329,22 @@ function M.stop(bufnr)
   -- Drain any pending async work before closing
   drain_queue(bufnr)
 
-  run_cmd({ "close", "--session", state.session_path, "--pretty" })
+  local result = run_cmd({ "close", "--session", state.session_path, "--pretty" })
+
+  -- Archive the exported Path document (skip if no edits were made)
+  if result and result ~= "" and archive_dir and state.step_count > 0 then
+    local file = vim.api.nvim_buf_get_name(bufnr)
+    local basename = vim.fn.fnamemodify(file, ":t") or "unknown"
+    local timestamp = os.date("%Y%m%dT%H%M%S")
+    local archive_path = archive_dir .. "/" .. basename .. "." .. timestamp .. ".path.json"
+    local f = io.open(archive_path, "w")
+    if f then
+      f:write(result .. "\n")
+      f:close()
+    else
+      vim.notify("[toolpath] failed to write archive: " .. archive_path, vim.log.levels.ERROR)
+    end
+  end
 
   -- Clean up
   clear_buf_vars(bufnr)
@@ -414,9 +431,19 @@ function M._get_bin()
   return path_bin
 end
 
---- Internal accessor: session directory (used by health check).
+--- Internal accessor: base session directory (used by health check).
 function M._get_session_dir()
   return default_session_dir
+end
+
+--- Internal accessor: live session directory.
+function M._get_live_dir()
+  return live_dir
+end
+
+--- Internal accessor: archive directory.
+function M._get_archive_dir()
+  return archive_dir
 end
 
 -- ── Setup ────────────────────────────────────────────────────────────────
@@ -476,7 +503,39 @@ function M.setup(opts)
     vim.validate("opts.record.pattern", opts.record.pattern, "string", true)
 
     default_session_dir = vim.fn.expand(opts.record.dir)
-    vim.fn.mkdir(default_session_dir, "p")
+    live_dir = default_session_dir .. "/live"
+    archive_dir = default_session_dir .. "/archive"
+    vim.fn.mkdir(live_dir, "p")
+    vim.fn.mkdir(archive_dir, "p")
+
+    -- Emit a README so the directory is self-documenting
+    local readme_path = default_session_dir .. "/README.md"
+    if not vim.uv.fs_stat(readme_path) then
+      local f = io.open(readme_path, "w")
+      if f then
+        f:write(table.concat({
+          "# Toolpath session data",
+          "",
+          "This directory is managed by [toolpath.nvim](https://github.com/empathic/toolpath-nvim).",
+          "",
+          "## Structure",
+          "",
+          "- **`live/`** — Active session state files. These are temporary working",
+          "  files used while tracking is in progress. Safe to delete if stale",
+          "  (e.g. after a crash).",
+          "",
+          "- **`archive/`** — Exported Path documents (JSON). Each file is a",
+          "  complete Toolpath Path capturing the full editing history of a",
+          "  session: every edit, every undo branch, with diffs, actors, and",
+          "  timestamps.",
+          "",
+          "  Filenames follow the pattern: `<filename>.<timestamp>.path.json`",
+          "",
+        }, "\n"))
+        f:close()
+      end
+    end
+
     if opts.record.auto ~= false then
       local pattern = opts.record.pattern or "*"
       vim.api.nvim_create_autocmd("BufReadPost", {
