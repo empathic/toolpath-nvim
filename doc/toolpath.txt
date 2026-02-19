@@ -14,7 +14,8 @@ CONTENTS                                                   *toolpath-contents*
     6. Statusline .............................. |toolpath-statusline|
     7. Buffer variables ........................ |toolpath-variables|
     8. Health check ............................ |toolpath-health|
-    9. How it works ............................ |toolpath-how-it-works|
+    9. VCS integration ......................... |toolpath-vcs|
+   10. How it works ............................ |toolpath-how-it-works|
 
 ==============================================================================
 1. INTRODUCTION                                        *toolpath-introduction*
@@ -121,10 +122,16 @@ record ~
     If {file} is given, writes to that path. Otherwise opens in a
     new scratch buffer with filetype=json.
 
+                                                       *:ToolpathAnnotate*
+:ToolpathAnnotate [text]
+    Annotate the current head step. Accepts optional intent text.
+    For full control (targeting specific steps, attaching source or
+    refs), use |toolpath.annotate()| from Lua.
+
                                                          *:ToolpathStatus*
 :ToolpathStatus
     Print current session status: session path, actor, step count,
-    undo sequence number, and plugin version.
+    undo sequence number, VCS commit, and plugin version.
 
 ==============================================================================
 5. LUA API                                                  *toolpath-api*
@@ -151,6 +158,38 @@ toolpath.note({intent})
                                                         *toolpath.export()*
 toolpath.export([output_file])
     Export the Path document. Opens in scratch buffer if no file given.
+
+                                                     *toolpath.annotate()*
+toolpath.annotate({opts})
+    Annotate a step with metadata. {opts} is a table:
+
+    step ~
+        string (default: head step)
+        The step ID to annotate.
+
+    intent ~
+        string
+        Intent text for the step.
+
+    source ~
+        table
+        VCS source object, e.g. `{ type = "git", revision = "abc123" }`.
+
+    refs ~
+        table[]
+        Array of ref objects, e.g.
+        `{{ rel = "issue", href = "https://..." }}`.
+
+    Example:
+>lua
+    require("toolpath").annotate({
+      intent = "fix edge case",
+      source = { type = "git", revision = "abc123" },
+      refs = {
+        { rel = "issue", href = "https://github.com/org/repo/issues/42" },
+      },
+    })
+<
 
                                                     *toolpath.statusline()*
 toolpath.statusline()
@@ -222,7 +261,31 @@ Run `:checkhealth toolpath` to verify your setup. The health check verifies:
 - Reports plugin version
 
 ==============================================================================
-9. HOW IT WORKS                                      *toolpath-how-it-works*
+9. VCS INTEGRATION                                          *toolpath-vcs*
+
+When a tracked file is inside a git repository, the plugin automatically
+anchors the session to the current VCS state:
+
+- At session start, `--base-uri` (derived from the git remote) and
+  `--base-ref` (current HEAD commit) are passed to `path track init`.
+  This sets `path.base` in the output document.
+
+- On each edit, `--source` is passed to `path track step` with the
+  cached git HEAD as a JSON `vcsSource` object:
+  `{"type":"git","revision":"abc123","branch":"main"}`
+
+- The git HEAD cache is refreshed on |FocusGained| and |ShellCmdPost|
+  events, so commits made in external terminals or via |:!| are picked
+  up without polling on every keystroke.
+
+When multiple files in the same repo are being tracked, their Path
+documents share `base.ref` and `source.revision` values. Consumers can
+correlate them by matching these identifiers.
+
+Files not in a git repo are tracked normally without VCS metadata.
+
+==============================================================================
+10. HOW IT WORKS                                     *toolpath-how-it-works*
 
 1. |:ToolpathStart| (or auto mode) calls `path track init`, piping the
    buffer content as the initial state. The CLI returns a session file path.

@@ -157,8 +157,9 @@ When a buffer is closed, the session is exported to `archive/` as
 | `:ToolpathStart [actor]` | Start tracking the current buffer. Optional actor override. |
 | `:ToolpathStop` | Stop tracking and close the session. |
 | `:ToolpathNote <text>` | Annotate the current head step with intent. |
+| `:ToolpathAnnotate [text]` | Annotate the head step. Use Lua API for full control. |
 | `:ToolpathExport [file]` | Export the Path document. Opens in a scratch buffer if no file given. |
-| `:ToolpathStatus` | Print session status: path, actor, step count, undo seq, version. |
+| `:ToolpathStatus` | Print session status: path, actor, step count, VCS commit, version. |
 
 ## Statusline
 
@@ -216,11 +217,29 @@ toolpath.setup(opts)              -- configure the plugin
 toolpath.start(actor, quiet)      -- start tracking current buffer
 toolpath.stop(bufnr)              -- stop tracking (default: current buffer)
 toolpath.note(intent)             -- annotate the current head step
+toolpath.annotate(opts)           -- annotate any step (intent, source, refs)
 toolpath.export(output_file)      -- export Path document
 toolpath.statusline()             -- "[toolpath: N steps]" or ""
 toolpath.status()                 -- print session info via vim.notify
 toolpath.version                  -- "0.1.0"
 ```
+
+## VCS integration
+
+When a tracked file is inside a git repository, the plugin automatically
+anchors the session to VCS state:
+
+- **Session start**: `--base-uri` (from git remote) and `--base-ref` (HEAD
+  commit) are passed to `path track init`, setting `path.base` in the output.
+- **Each edit**: `--source '{"type":"git","revision":"...","branch":"..."}'` is
+  passed to `path track step`, landing in `step.meta.source`.
+- **Cache refresh**: git HEAD is cached per repo and refreshed on `FocusGained`
+  and `ShellCmdPost` — no git calls on every keystroke.
+
+Multiple files in the same repo share `base.ref` and `source.revision` values,
+so consumers can correlate their Path documents without session UUIDs.
+
+Files outside a git repo are tracked normally without VCS metadata.
 
 ## Undo tree navigation
 
