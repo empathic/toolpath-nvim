@@ -12,6 +12,10 @@ vim.api.nvim_create_user_command("ToolpathNote", function(opts)
   require("toolpath").note(opts.args)
 end, { nargs = 1, desc = "Set intent on the current head step" })
 
+vim.api.nvim_create_user_command("ToolpathAnnotate", function(opts)
+  require("toolpath").annotate({ intent = opts.args ~= "" and opts.args or nil })
+end, { nargs = "?", desc = "Annotate the current head step (optional: intent)" })
+
 vim.api.nvim_create_user_command("ToolpathExport", function(opts)
   require("toolpath").export(opts.args ~= "" and opts.args or nil)
 end, { nargs = "?", desc = "Export Toolpath document (optional: output file)" })

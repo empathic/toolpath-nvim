@@ -5,7 +5,7 @@
 
 local M = {}
 
-M.version = "0.1.0"
+M.version = "0.2.0"
 
 -- Per-buffer state: { session_path, last_seq, async_queue, step_count, ... }
 local buf_state = {}
@@ -120,6 +120,105 @@ local function drain_queue(bufnr)
   state.queue_running = false
 end
 
+-- ── Git helpers ──────────────────────────────────────────────────────────
+
+-- Cache: repo_root → { commit, branch, remote_url }
+local git_cache = {}
+
+--- Resolve the git repo root for a file directory. Returns nil if not in a repo.
+local function get_repo_root(file_dir)
+  local result = vim.system(
+    { "git", "-C", file_dir, "rev-parse", "--show-toplevel" },
+    { text = true }
+  ):wait()
+  if result.code ~= 0 then return nil end
+  return vim.trim(result.stdout)
+end
+
+--- Refresh the git state cache for a repo root.
+local function refresh_git_cache(repo_root)
+  local head = vim.system(
+    { "git", "-C", repo_root, "rev-parse", "HEAD" },
+    { text = true }
+  ):wait()
+  if head.code ~= 0 then
+    git_cache[repo_root] = nil
+    return nil
+  end
+
+  local branch = vim.system(
+    { "git", "-C", repo_root, "rev-parse", "--abbrev-ref", "HEAD" },
+    { text = true }
+  ):wait()
+
+  local remote = vim.system(
+    { "git", "-C", repo_root, "remote", "get-url", "origin" },
+    { text = true }
+  ):wait()
+
+  git_cache[repo_root] = {
+    commit = vim.trim(head.stdout),
+    branch = (branch.code == 0) and vim.trim(branch.stdout) or nil,
+    remote_url = (remote.code == 0) and vim.trim(remote.stdout) or nil,
+  }
+  return git_cache[repo_root]
+end
+
+--- Normalize a git remote URL into a base-uri string.
+--- "git@github.com:org/repo.git" → "github:org/repo"
+--- "https://github.com/org/repo.git" → "github:org/repo"
+--- Falls back to the raw URL if the pattern isn't recognized.
+local function format_base_uri(remote_url)
+  if not remote_url then return nil end
+
+  -- SSH format: git@<host>:<org>/<repo>.git
+  local host, path = remote_url:match("^git@([^:]+):(.+)$")
+  if not host then
+    -- HTTPS format: https://<host>/<org>/<repo>.git
+    host, path = remote_url:match("^https?://([^/]+)/(.+)$")
+  end
+
+  if host and path then
+    path = path:gsub("%.git$", "")
+    local short = host:match("^([^.]+)%.")
+    if short then
+      return short .. ":" .. path
+    end
+    return host .. ":" .. path
+  end
+
+  return remote_url
+end
+
+--- Get cached git state for a file. Returns (state, repo_root) or (nil, nil).
+local function get_git_state(file)
+  local dir = vim.fn.fnamemodify(file, ":h")
+  local root = get_repo_root(dir)
+  if not root then return nil, nil end
+  local state = git_cache[root] or refresh_git_cache(root)
+  return state, root
+end
+
+--- Build the --source JSON string for a step call from cached git state.
+local function build_source_json(repo_root)
+  local state = git_cache[repo_root]
+  if not state then return nil end
+  local obj = { type = "git", revision = state.commit }
+  if state.branch and state.branch ~= "HEAD" then
+    obj.branch = state.branch
+  end
+  return vim.json.encode(obj)
+end
+
+--- Refresh all cached repos (called on FocusGained, ShellCmdPost).
+local function refresh_all_git_caches()
+  for root, _ in pairs(git_cache) do
+    refresh_git_cache(root)
+  end
+end
+
+-- ── Undo tree helpers ────────────────────────────────────────────────────
+
 --- Build a map of seq → parent_seq from undotree().entries.
 --- The entries list is the current undo path; each entry's `alt` field
 --- holds branches that were replaced at that point.
@@ -187,6 +286,9 @@ local function on_text_changed(bufnr)
   state.last_seq = cur_seq
   state.last_seq_last = seq_last
 
+  -- Build --source arg from cached git state
+  local source_json = state.repo_root and build_source_json(state.repo_root)
+
   if is_new_edit then
     -- Check for intermediate undo entries (TextChanged batched > 1 entry)
     local gap = cur_seq - prev_seq
@@ -196,12 +298,17 @@ local function on_text_changed(bufnr)
       for seq = prev_seq + 1, cur_seq - 1 do
         vim.cmd("silent! undo " .. seq)
         local content = get_buffer_text(bufnr)
-        run_cmd({
+        local step_args = {
           "step",
           "--session", state.session_path,
           "--seq", tostring(seq),
           "--parent-seq", tostring(parent_map[seq] or prev_seq),
-        }, content)
+        }
+        if source_json then
+          table.insert(step_args, "--source")
+          table.insert(step_args, source_json)
+        end
+        run_cmd(step_args, content)
         state.step_seqs[seq] = true
         state.step_count = state.step_count + 1
       end
@@ -212,12 +319,17 @@ local function on_text_changed(bufnr)
 
     -- Record the current edit (async)
     local content = get_buffer_text(bufnr)
-    enqueue(bufnr, {
+    local step_args = {
       "step",
       "--session", state.session_path,
       "--seq", tostring(cur_seq),
       "--parent-seq", tostring(prev_seq),
-    }, content, function(stdout, ok)
+    }
+    if source_json then
+      table.insert(step_args, "--source")
+      table.insert(step_args, source_json)
+    end
+    enqueue(bufnr, step_args, content, function(stdout, ok)
       if not buf_state[bufnr] then return end
       if ok and stdout and stdout ~= "skip" then
         vim.notify("[toolpath] " .. stdout, vim.log.levels.DEBUG)
@@ -261,6 +373,9 @@ function M.start(actor_override, quiet)
   local actor = get_actor(actor_override)
   local content = get_buffer_text(bufnr)
 
+  -- Resolve git state for VCS anchoring
+  local git_state, repo_root = get_git_state(file)
+
   local init_args = { "init", "--file", file, "--actor", actor }
   if actor_def_json then
     table.insert(init_args, "--actor-def")
@@ -279,6 +394,17 @@ function M.start(actor_override, quiet)
     table.insert(init_args, live_dir)
   end
 
+  -- VCS anchoring: --base-uri and --base-ref
+  if git_state then
+    local base_uri = format_base_uri(git_state.remote_url)
+    if base_uri then
+      table.insert(init_args, "--base-uri")
+      table.insert(init_args, base_uri)
+    end
+    table.insert(init_args, "--base-ref")
+    table.insert(init_args, git_state.commit)
+  end
+
   local session_path = run_cmd(init_args, content)
   if not session_path then return end
 
@@ -286,6 +412,7 @@ function M.start(actor_override, quiet)
   buf_state[bufnr] = {
     session_path = session_path,
     actor = actor,
+    repo_root = repo_root,    -- nil if file is not in a git repo
     last_seq = tree.seq_cur or 0,
     last_seq_last = tree.seq_last or 0,
     step_seqs = {},     -- seqs that have recorded steps (for ancestor lookup)
@@ -364,6 +491,51 @@ function M.note(intent)
   vim.notify("[toolpath] noted: " .. intent, vim.log.levels.INFO)
 end
 
+--- Annotate a step with intent, source, and/or refs.
+---@param opts table
+---   - step: string|nil — step ID to annotate (default: head)
+---   - intent: string|nil — intent text
+---   - source: table|nil — vcsSource object (e.g. { type = "git", revision = "abc123" })
+---   - refs: table[]|nil — array of ref objects (e.g. {{ rel = "issue", href = "..." }})
+function M.annotate(opts)
+  opts = opts or {}
+  local bufnr = vim.api.nvim_get_current_buf()
+  local state = buf_state[bufnr]
+  if not state then
+    vim.notify("[toolpath] not tracking this buffer", vim.log.levels.WARN)
+    return
+  end
+
+  local args = { "annotate", "--session", state.session_path }
+
+  if opts.step then
+    table.insert(args, "--step")
+    table.insert(args, opts.step)
+  end
+  if opts.intent then
+    table.insert(args, "--intent")
+    table.insert(args, opts.intent)
+  end
+  if opts.source then
+    table.insert(args, "--source")
+    table.insert(args, vim.json.encode(opts.source))
+  end
+  if opts.refs then
+    for _, ref in ipairs(opts.refs) do
+      table.insert(args, "--ref")
+      table.insert(args, vim.json.encode(ref))
+    end
+  end
+
+  run_cmd(args)
+
+  if opts.intent then
+    vim.notify("[toolpath] annotated: " .. opts.intent, vim.log.levels.INFO)
+  else
+    vim.notify("[toolpath] step annotated", vim.log.levels.INFO)
+  end
+end
+
 function M.export(output_file)
   local bufnr = vim.api.nvim_get_current_buf()
   local state = buf_state[bufnr]
@@ -416,14 +588,22 @@ function M.status()
     return
   end
   local tree = vim.fn.undotree()
-  vim.notify(table.concat({
+  local lines = {
     "[toolpath] status",
     "  session:  " .. state.session_path,
     "  actor:    " .. state.actor,
     "  steps:    " .. state.step_count,
     "  undo seq: " .. (tree.seq_cur or 0),
     "  version:  " .. M.version,
-  }, "\n"), vim.log.levels.INFO)
+  }
+  if state.repo_root then
+    local gs = git_cache[state.repo_root]
+    if gs then
+      table.insert(lines, "  vcs:      " .. gs.commit:sub(1, 12)
+        .. (gs.branch and (" (" .. gs.branch .. ")") or ""))
+    end
+  end
+  vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO)
 end
 
 --- Internal accessor: resolved binary path (used by health check).
@@ -546,7 +726,22 @@ function M.setup(opts)
     end
   end
 
+  -- Refresh git caches when Neovim regains focus or a shell command completes
+  -- (catches commits made in external terminals or via :! commands)
+  local git_group = vim.api.nvim_create_augroup("ToolpathGit", { clear = true })
+  vim.api.nvim_create_autocmd({ "FocusGained", "ShellCmdPost" }, {
+    group = git_group,
+    callback = refresh_all_git_caches,
+  })
+
   M._setup_done = true
 end
+
+-- Exported for testing only. Not part of the public API.
+M._internals = {
+  format_base_uri = format_base_uri,
+  build_parent_map = build_parent_map,
+  find_step_ancestor = find_step_ancestor,
+}
 
 return M
