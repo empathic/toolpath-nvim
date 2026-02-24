@@ -52,7 +52,7 @@ and their args are documented in `local/track-source-annotate.md` and
 - `init` — creates session, returns session path on stdout. Accepts
   `--base-uri` and `--base-ref` for VCS anchoring.
 - `step` — records an edit. Accepts `--source` (JSON vcsSource). Async in
-  normal flow, sync during gap replay.
+  normal flow, sync during gap replay (on scratch buffer).
 - `visit` — caches content for undo/redo navigation. No `--source`.
 - `note` — sets intent on head step. Still works, not deprecated.
 - `annotate` — generalized note. Can target any step, set intent, source, refs.
@@ -72,10 +72,17 @@ and `--source` JSON. This keeps the CLI editor-agnostic and VCS-agnostic.
 `ShellCmdPost` trigger cache refresh. Never run git commands in the
 `on_text_changed` hot path.
 
+**Never modify buffer contents.** The plugin is a passive observer — it reads
+buffer text via `nvim_buf_get_lines` but must never use `vim.cmd("undo")`,
+`nvim_buf_set_lines`, or any other API that mutates a tracked buffer. Gap
+replay uses a hidden scratch buffer with `wundo`/`rundo` to clone the undo
+tree. This prevents interference with the user's editing, LSP, and other
+plugins.
+
 **Async for step/visit, sync for everything else.** The `on_text_changed`
 handler enqueues step and visit calls on a per-buffer serial queue using
 `vim.system()` callbacks. Gap replay (intermediate undo entries) is sync
-because it moves the buffer through undo states. `init`, `close`, `note`,
+because it replays on a scratch buffer. `init`, `close`, `note`,
 `annotate`, and `export` are sync.
 
 **Stop order matters.** `M.stop()` must: (1) delete the augroup first to

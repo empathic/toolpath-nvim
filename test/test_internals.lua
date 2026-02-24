@@ -87,4 +87,23 @@ T.test("find_step_ancestor: target seq is 0 (initial state)", function()
   T.eq(I.find_step_ancestor(parent_map, 1, step_seqs), 0)
 end)
 
+T.test("find_step_ancestor: second branch from seq 0 returns 0 (orphan)", function()
+  -- Undo tree: 0 → 1 → 2, 0 → 3 (two branches from initial state)
+  local parent_map = { [1] = 0, [2] = 1, [3] = 0 }
+  local step_seqs = { [1] = true }  -- step at seq 1, none at seq 0
+  -- Seq 3 walks up: parent=0, step_seqs[0]=nil, parent==0 → returns 0
+  -- This creates an orphan in the Path document. Fixed when CLI creates
+  -- a root step at seq 0 on init (step_seqs[0] = true).
+  T.eq(I.find_step_ancestor(parent_map, 3, step_seqs), 0)
+end)
+
+T.test("find_step_ancestor: root step at seq 0 connects second branch", function()
+  -- Same undo tree, but with CLI root-step support (step_seqs[0] = true).
+  -- Return value is the same (0), but the CLI will map seq 0 to step-000
+  -- instead of "" — the step has a real parent and the graph is connected.
+  local parent_map = { [1] = 0, [2] = 1, [3] = 0 }
+  local step_seqs = { [0] = true, [1] = true }
+  T.eq(I.find_step_ancestor(parent_map, 3, step_seqs), 0)
+end)
+
 os.exit(T.run())
