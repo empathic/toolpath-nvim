@@ -5,7 +5,7 @@
 
 local M = {}
 
-M.version = "0.2.0"
+M.version = "0.3.0"
 
 -- Per-buffer state: { session_path, last_seq, async_queue, step_count, ... }
 local buf_state = {}
@@ -272,7 +272,6 @@ end
 local function on_text_changed(bufnr)
   local state = buf_state[bufnr]
   if not state then return end
-  if state.replaying then return end
 
   local tree = vim.fn.undotree()
   local cur_seq = tree.seq_cur or 0
@@ -293,28 +292,46 @@ local function on_text_changed(bufnr)
     -- Check for intermediate undo entries (TextChanged batched > 1 entry)
     local gap = cur_seq - prev_seq
     if gap > 1 then
-      state.replaying = true
       local parent_map = build_parent_map(tree.entries)
-      for seq = prev_seq + 1, cur_seq - 1 do
-        vim.cmd("silent! undo " .. seq)
-        local content = get_buffer_text(bufnr)
-        local step_args = {
-          "step",
-          "--session", state.session_path,
-          "--seq", tostring(seq),
-          "--parent-seq", tostring(parent_map[seq] or prev_seq),
-        }
-        if source_json then
-          table.insert(step_args, "--source")
-          table.insert(step_args, source_json)
+      -- Clone undo tree to hidden scratch buffer to avoid modifying tracked buffer
+      local undo_tmp = vim.fn.tempname()
+      local ok_wundo = pcall(vim.cmd, "wundo! " .. vim.fn.fnameescape(undo_tmp))
+      if ok_wundo then
+        local orig_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+        local scratch = vim.api.nvim_create_buf(false, true)
+        vim.api.nvim_buf_set_lines(scratch, 0, -1, false, orig_lines)
+        local ok_rundo = pcall(function()
+          vim.api.nvim_buf_call(scratch, function()
+            vim.cmd("silent rundo " .. vim.fn.fnameescape(undo_tmp))
+          end)
+        end)
+        if ok_rundo then
+          local saved_ei = vim.o.eventignore
+          vim.o.eventignore = "all"
+          for seq = prev_seq + 1, cur_seq - 1 do
+            vim.api.nvim_buf_call(scratch, function()
+              vim.cmd("silent! undo " .. seq)
+            end)
+            local content = get_buffer_text(scratch)
+            local step_args = {
+              "step",
+              "--session", state.session_path,
+              "--seq", tostring(seq),
+              "--parent-seq", tostring(parent_map[seq] or prev_seq),
+            }
+            if source_json then
+              table.insert(step_args, "--source")
+              table.insert(step_args, source_json)
+            end
+            run_cmd(step_args, content)
+            state.step_seqs[seq] = true
+            state.step_count = state.step_count + 1
+          end
+          vim.o.eventignore = saved_ei
         end
-        run_cmd(step_args, content)
-        state.step_seqs[seq] = true
-        state.step_count = state.step_count + 1
+        vim.api.nvim_buf_delete(scratch, { force = true })
       end
-      -- Restore to current seq
-      vim.cmd("silent! undo " .. cur_seq)
-      state.replaying = false
+      os.remove(undo_tmp)
     end
 
     -- Record the current edit (async)
@@ -415,12 +432,14 @@ function M.start(actor_override, quiet)
     repo_root = repo_root,    -- nil if file is not in a git repo
     last_seq = tree.seq_cur or 0,
     last_seq_last = tree.seq_last or 0,
-    step_seqs = {},     -- seqs that have recorded steps (for ancestor lookup)
+    step_seqs = {},     -- seqs with recorded steps; seq 0 pending CLI root-step support
     step_count = 0,     -- total steps recorded in this session
-    replaying = false,  -- guard against re-entrancy during gap replay
     async_queue = {},   -- serial queue for async CLI calls
     queue_running = false,
   }
+
+  -- TODO(cli): Once `init` creates a root step at seq 0, enable:
+  -- buf_state[bufnr].step_seqs[0] = true
 
   set_buf_vars(bufnr, buf_state[bufnr])
 
